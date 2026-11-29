@@ -4,6 +4,7 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 import "Model.js" as Model
+import "Probe.js" as Probe
 
 // Panel for gdeyoung.armoury — v0.3.0 tabbed redesign.
 // Three tabs (Overview / Battery / Advanced), each its own file — a plain
@@ -55,7 +56,17 @@ Panel {
       wear: root.battery.wear,
       gpuMode: root.gpuCurrent,
       gpuSwitchable: root.gpuCap.switchable,
-      rebootPending: root.rebootPending
+      rebootPending: root.rebootPending,
+      // Probe lifecycle (v0.5.1): last exit code per process (0 = clean,
+      // 124/137 = killed at its deadline), non-zero exits and deadline hits
+      // since load, and the deadlines themselves. Host counters, not the panel's.
+      probe: {
+        probeExit: root.hostWidget ? root.hostWidget.probeExit : -1,
+        writeExit: root.hostWidget ? root.hostWidget.writeExit : -1,
+        failures: root.hostWidget ? root.hostWidget.probeFailures : 0,
+        deadlines: root.hostWidget ? root.hostWidget.probeDeadlines : 0,
+        deadlineMs: Probe.DEADLINE_MS
+      }
     });
   }
 
