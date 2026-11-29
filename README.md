@@ -57,16 +57,17 @@ this plugin displays the active profile but doesn't set it.
 ## Install
 
 ```bash
-git clone https://github.com/gdeyoung/omarchy-armoury.git
-cd omarchy-armoury
-./install.sh                  # widget: installs + enables, read-only
-omarchy restart shell
+omarchy plugin add https://github.com/gdeyoung/omarchy-armoury.git --enable --yes
 ```
 
-Optional write support (battery care mode):
+That is the whole install. The plugin lands under `~/.config/omarchy/plugins/gdeyoung.armoury`, is enabled, joins the bar's right section (the manifest's `defaultSection`), and updates with `omarchy plugin update gdeyoung.armoury`.
+
+There is no `install.sh`. The v0.5.0 one had drifted from the tree — it copied five files and skipped every tab, `Gauge.qml` and `InfoPair.qml` — so an install from a clone left a panel that could not load its tabs. One install path, the standard one.
+
+Optional write support (battery care mode, charge limit, GPU mode, fan curve) is a separate sudo step, unchanged:
 
 ```bash
-sudo bash helper/install-helper.sh   # installs /usr/local/bin/omarchy-armoury-helper + polkit action
+sudo bash ~/.config/omarchy/plugins/gdeyoung.armoury/helper/install-helper.sh   # installs /usr/local/bin/omarchy-armoury-helper + polkit action
 ```
 
 The helper is a strictly whitelisted writer: `charge-mode 0|1|2`,
@@ -90,6 +91,10 @@ prints one JSON line (attributes, battery threshold, fan, temps, profile,
 identity) on a timer; the widget parses it with a pure `Model.js` that also
 runs under `node --test`. Writes are validated client-side, then executed by
 the polkit helper, then re-read.
+
+## What's new
+
+- **v0.5.1** — Bar thermometer renders full size: the chip text inside `BarIconButton.text` scaled the whole string down to one icon slot (same OpticalGlyph bug as powercore); glyph-only `text`, chip via `labelText`. Probe lifecycle: every process has a hard deadline. `armoury.sh` runs under `timeout(1)` with a 3 s limit — a stalled helper is terminated together with all of its descendants, its partial output is rejected by the parse guard (the previous sample stays), and the next tick retries. The polkit write runs under a 120 s limit, so an abandoned password prompt no longer leaves the panel on "Applying…" forever; a write killed at its limit is reported as a timeout. `status` gains a `probe` block (exit codes, failures, deadline hits, deadlines). `install.sh` is gone — it copied five files and skipped every tab — so the standard `omarchy plugin add` is the only install path; the polkit helper stays a separate, documented sudo step. Tests: `tests/deadline.test.mjs`, `tests/packaging.test.mjs`. From the marketplace review, #16029.
 
 ## License
 

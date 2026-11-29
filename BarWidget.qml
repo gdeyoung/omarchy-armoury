@@ -4,6 +4,7 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 import "Model.js" as Model
+import "Probe.js" as Probe
 
 // Bar entry for gdeyoung.armoury: CPU temperature chip + icon, click opens
 // the panel. Reads via the stateless armoury.sh probe; writes (battery care
@@ -30,7 +31,9 @@ BarWidget {
   // fast poll lives in Panel.qml while it is open.
   Process {
     id: probe
-    command: ["/bin/bash", root.scriptPath]
+    // Started under Probe.js's deadline: a stalled helper is terminated —
+    // with all of its descendants — and the next tick retries.
+    command: Probe.script(Probe.DEADLINE_MS.probe, root.scriptPath)
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -39,6 +42,7 @@ BarWidget {
           root.state = next;
       }
     }
+    onExited: function (code) { root.noteProbeExit("probe", code) }
   }
 
   Timer {
@@ -52,6 +56,24 @@ BarWidget {
   function refresh() {
     if (!probe.running)
       probe.running = true;
+  }
+
+  // --- probe lifecycle (v0.5.1) ------------------------------------------
+  // Every process runs under a hard deadline (Probe.js). Last exit code per
+  // process: 0 = clean, 124/137 = the run hit its deadline. A probe run that
+  // did not exit cleanly keeps the previous sample (its JSON is incomplete and
+  // was rejected by parseProbe); `running` clears on death, so the next tick
+  // simply starts again.
+  property int probeExit: -1
+  property int writeExit: -1
+  property int probeFailures: 0      // non-zero exits since load
+  property int probeDeadlines: 0     // of those, runs killed at their deadline
+
+  function noteProbeExit(which, code) {
+    if (which === "probe") root.probeExit = code
+    else root.writeExit = code
+    if (code !== 0) root.probeFailures++
+    if (code === 124 || code === 137) root.probeDeadlines++
   }
 
   // --- writes (polkit-gated) ---------------------------------------------
@@ -91,17 +113,23 @@ BarWidget {
       cmd = cmd.concat([item.kind, String(item.index), String(item.value)]);
     else
       cmd.push(String(item.value));
-    writeProc.command = cmd;
+    // Generous deadline: the run includes the polkit password prompt, so the
+    // limit only catches an abandoned prompt (writeBusy would never clear).
+    writeProc.command = Probe.wrap(Probe.DEADLINE_MS.write, cmd);
     writeProc.running = true;
   }
 
   Process {
     id: writeProc
     onExited: function (exitCode) {
+      root.noteProbeExit("write", exitCode);
       if (exitCode !== 0) {
         root.writeBusy = false;
         root.writeQueue = [];
-        root.writeResult = "failed (exit " + exitCode + ")";
+        // 124 / 137: timeout(1) reports a run killed at its deadline.
+        root.writeResult = exitCode === 124 || exitCode === 137
+          ? "timed out (" + (Probe.DEADLINE_MS.write / 1000) + " s)"
+          : "failed (exit " + exitCode + ")";
         root.refresh();
         return;
       }
