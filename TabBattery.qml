@@ -107,7 +107,11 @@ Column {
     width: parent.width
     wrapMode: Text.Wrap
     textFormat: Text.PlainText
-    text: "Firmware reports raw value " + (root.chargeMode.rawValue || "?") + " — unknown mode; pick a mode to set one explicitly."
+    // "pick a mode" is moot when the selector is hidden for a read-only node.
+    text: "Firmware reports raw value " + (root.chargeMode.rawValue || "?") +
+      (root.chargeMode.writable
+        ? " — unknown mode; pick a mode to set one explicitly."
+        : " — outside the documented set; shown as-is.")
     color: root.foreground
     opacity: 0.6
     font.family: root.fontFamily

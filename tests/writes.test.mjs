@@ -31,6 +31,8 @@ test('a read-only charge_mode hides the selector and says why (issue #1)', () =>
   const tb = src('TabBattery.qml');
   assert.match(tb, /visible: root\.chargeMode\.supported && !root\.chargeMode\.writable/);
   assert.match(tb, /read-only/);
+  // the quirk line must not tell a read-only board to "pick a mode"
+  assert.match(tb, /chargeMode\.writable\s*\?\s*" — unknown mode; pick a mode to set one explicitly\."\s*:\s*" — outside the documented set; shown as-is\."\)/);
   assert.match(tb, /visible: root\.chargeMode\.supported && root\.chargeMode\.writable && root\.chargeMode\.options\.length > 0/);
   const ta = src('TabAdvanced.qml');
   assert.match(ta, /thresholdWritable !== false/);
