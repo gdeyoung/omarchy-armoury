@@ -175,7 +175,7 @@ Column {
     Text {
       visible: root.writeBusy || (root.writeResult !== "" && root.writeResult !== "applied")
       width: parent.width
-      elide: Text.ElideRight
+      wrapMode: Text.Wrap
       textFormat: Text.PlainText
       text: root.writeBusy ? "Applying…" : root.writeResult
       color: root.accent

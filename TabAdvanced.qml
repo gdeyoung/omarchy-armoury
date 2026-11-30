@@ -80,6 +80,9 @@ Column {
 
     PanelSlider {
       width: parent.width
+      // A read-only charge limit node (no write bit) cannot be moved even by
+      // the helper — hide the slider rather than fail on every drag.
+      visible: root.state.battery.thresholdWritable !== false
       bar: root.bar
       value: root.state.battery.threshold
       minimum: 20
@@ -102,6 +105,18 @@ Column {
             root.hostWidget.applyWrites("charge-limit", [{ verb: "charge-limit", value: Math.round(value) }]);
         }
       }
+    }
+
+    Text {
+      visible: root.state.battery.thresholdWritable === false
+      width: parent.width
+      wrapMode: Text.Wrap
+      textFormat: Text.PlainText
+      text: "Firmware exposes the charge limit read-only on this board."
+      color: root.foreground
+      opacity: 0.5
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
     }
 
     Text {
@@ -143,6 +158,21 @@ Column {
         fontFamily: root.fontFamily
       }
     }
+  }
+
+  // ===== Write status ======================================================
+  // Shared with the Battery and Fan tabs (one write queue per widget). The
+  // Advanced tab used to fail silently — a helper-missing charge-limit write
+  // showed nothing at all (issue #2).
+  Text {
+    visible: root.writeBusy || (root.writeResult !== "" && root.writeResult !== "applied")
+    width: parent.width
+    wrapMode: Text.Wrap
+    textFormat: Text.PlainText
+    text: root.writeBusy ? "Applying…" : root.writeResult
+    color: root.accent
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.caption
   }
 
   // ===== Pending reboot banner =============================================

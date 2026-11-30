@@ -72,8 +72,22 @@ Column {
     font.pixelSize: Style.font.bodySmall
   }
 
+  Text {
+    visible: root.chargeMode.supported && !root.chargeMode.writable
+    width: parent.width
+    textFormat: Text.PlainText
+    // Issue #1: some boards expose charge_mode read-only (0444, no store
+    // method) — offering the selector only produces failing writes.
+    text: "Firmware exposes charge mode read-only on this board — writes always fail, so the selector is hidden."
+    wrapMode: Text.Wrap
+    color: root.foreground
+    opacity: 0.6
+    font.family: root.fontFamily
+    font.pixelSize: Style.font.bodySmall
+  }
+
   ButtonGroup {
-    visible: root.chargeMode.supported && root.chargeMode.options.length > 0
+    visible: root.chargeMode.supported && root.chargeMode.writable && root.chargeMode.options.length > 0
     width: parent.width
     foreground: root.foreground
     background: Color.background
@@ -93,7 +107,11 @@ Column {
     width: parent.width
     wrapMode: Text.Wrap
     textFormat: Text.PlainText
-    text: "Firmware reports raw value " + (root.chargeMode.rawValue || "?") + " — unknown mode; pick a mode to set one explicitly."
+    // "pick a mode" is moot when the selector is hidden for a read-only node.
+    text: "Firmware reports raw value " + (root.chargeMode.rawValue || "?") +
+      (root.chargeMode.writable
+        ? " — unknown mode; pick a mode to set one explicitly."
+        : " — outside the documented set; shown as-is.")
     color: root.foreground
     opacity: 0.6
     font.family: root.fontFamily
@@ -103,7 +121,7 @@ Column {
   Text {
     visible: root.writeBusy || (root.writeResult !== "" && root.writeResult !== "applied")
     width: parent.width
-    elide: Text.ElideRight
+    wrapMode: Text.Wrap
     textFormat: Text.PlainText
     text: root.writeBusy ? "Applying…" : root.writeResult
     color: root.accent
