@@ -72,7 +72,9 @@ function fanString(rpm) {
 
 function parseProbe(text) {
   var out = {
-    ok: false, attrs: {}, attrOrder: [], battery: { status: "", capacity: -1, threshold: -1 },
+    ok: false, attrs: {}, attrOrder: [],
+    battery: { status: "", capacity: -1, threshold: -1, thresholdWritable: true },
+    helper: true,
     fanRpm: 0, temps: { cpu: null, gpu: null, nvme: null },
     profile: "", profiles: [], epp: "", bios: "", board: "", family: ""
   };
@@ -89,7 +91,8 @@ function parseProbe(text) {
       display: String(a.display || a.name),
       current: String(a.current === null || a.current === undefined ? "" : a.current),
       possible: String(a.possible || "").split(";").filter(function (x) { return x !== ""; }),
-      type: String(a.type || "")
+      type: String(a.type || ""),
+      writable: flag(a.writable)
     };
     out.attrOrder.push(String(a.name));
   }
@@ -98,6 +101,8 @@ function parseProbe(text) {
   out.battery.status = String(b.status || "");
   out.battery.capacity = numOr(b.capacity, -1);
   out.battery.threshold = numOr(b.threshold, -1);
+  out.battery.thresholdWritable = flag(b.thresholdWritable);
+  out.helper = flag(d.helper);
   out.battery.cycles = numOr(b.cycles, null);
   out.battery.now = numOr(b.now, null);
   out.battery.full = numOr(b.full, null);
@@ -140,6 +145,12 @@ function numOrNull(v) {
   return v === null || v === undefined || v === "" ? null : numOr(v, null);
 }
 
+// flag: a probe boolean ("1"/"0" from the shell). A missing field means the
+// probe predates it — treat as true so nothing is hidden on an old probe.
+function flag(v) {
+  return v === undefined || v === null || v === true || v === 1 || v === "1" || v === "true";
+}
+
 // charge-mode state from parsed probe.
 // supported: firmware attribute exists.
 // current: integer value, or null when firmware reports something outside
@@ -148,7 +159,7 @@ function numOrNull(v) {
 //   according to the decode test; used only as a hint label, never asserted.
 function chargeMode(state) {
   var attr = state && state.attrs ? state.attrs["charge_mode"] : null;
-  if (!attr) return { supported: false, current: null, quirk: false, options: CHARGE_MODES };
+  if (!attr) return { supported: false, writable: false, current: null, quirk: false, options: CHARGE_MODES };
   var cur = null;
   var valid = attr.possible.length === 0 || attr.possible.indexOf(attr.current) >= 0;
   if (valid) cur = numOr(attr.current, null);
@@ -160,6 +171,9 @@ function chargeMode(state) {
   }
   return {
     supported: true,
+    // writable: the sysfs node has a write bit at all. Some boards expose
+    // charge_mode as 0444 — no store method, so even root fails (issue #1).
+    writable: attr.writable !== false,
     current: cur,
     quirk: !valid,
     rawValue: attr.current,
@@ -303,11 +317,25 @@ function batteryStats(p) {
   };
 }
 
+// writeFault: the status line for a finished write process. exitCode comes from
+// pkexec(1): 126 = the authentication dialog was dismissed; 127 = an
+// authorization error or the command could not be run — always the latter when
+// the helper binary is missing (issue #2). timeoutLabel is e.g. "30 s".
+function writeFault(exitCode, helperPresent, timeoutLabel) {
+  var n = Number(exitCode);
+  if (n === 124 || n === 137) return "timed out (" + (timeoutLabel || "the deadline") + ")";
+  if (n === 126) return "cancelled — the password prompt was dismissed";
+  if (n === 127 && helperPresent === false)
+    return "Write helper not installed — from the plugin folder: sudo bash helper/install-helper.sh";
+  if (n === 127) return "pkexec could not run the helper (exit 127) — is its polkit action installed?";
+  return "failed (exit " + exitCode + ")";
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     CHARGE_MODES, GPU_MODES, tempLevel, fanString, parseProbe,
     chargeMode, chargeModeLabel, pendingReboot, identityLines, validWrite,
     gpuCapability, gpuOptions, gpuMode, gpuWrites, batteryStats,
-    fanControl, validateCurve, fanCurveWrites, fanPolicyLabel
+    fanControl, validateCurve, fanCurveWrites, fanPolicyLabel, writeFault
   };
 }

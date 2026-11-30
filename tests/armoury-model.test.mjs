@@ -170,3 +170,39 @@ test('health below 100 is unchanged by the clamp', () => {
   assert.equal(bs.health, 80);
   assert.equal(bs.wear, 20);
 });
+
+test('parseProbe carries writability, threshold writability and helper presence (v0.5.2 probe)', () => {
+  const line = '{"attrs":[{"name":"charge_mode","display":"x","current":"1","possible":"0;1;2",' +
+    '"type":"enumeration","writable":"0"}],"battery":{"status":"Full","capacity":"100",' +
+    '"threshold":"80","thresholdWritable":"1"},"helper":"0"}';
+  const s = Model.parseProbe(line);
+  assert.equal(s.attrs.charge_mode.writable, false);
+  assert.equal(s.battery.thresholdWritable, true);
+  assert.equal(s.helper, false);
+  // a 0.5.1-or-older probe line has none of these fields: nothing gets hidden
+  const old = Model.parseProbe(FIXTURE);
+  assert.equal(old.attrs.charge_mode.writable, true);
+  assert.equal(old.battery.thresholdWritable, true);
+  assert.equal(old.helper, true);
+});
+
+test('chargeMode: supported but read-only on a board whose charge_mode has no write bit (issue #1)', () => {
+  const s = Model.parseProbe(FIXTURE.replace('"type":"enumeration"', '"type":"enumeration","writable":"0"'));
+  const cm = Model.chargeMode(s);
+  assert.equal(cm.supported, true);
+  assert.equal(cm.writable, false);
+  assert.equal(Model.chargeMode(Model.parseProbe(FIXTURE)).writable, true);
+});
+
+test('writeFault explains the helper-missing and dismissed-prompt exits (issue #2)', () => {
+  // pkexec(1): 126 = the authentication dialog was dismissed; 127 = an
+  // authorization error or the command could not be run — always the latter
+  // when the helper binary is missing.
+  assert.match(Model.writeFault(127, false), /helper not installed/i);
+  assert.match(Model.writeFault(127, false), /install-helper\.sh/);
+  assert.match(Model.writeFault(127, true), /polkit action/);
+  assert.match(Model.writeFault(126, true), /dismissed/);
+  assert.match(Model.writeFault(124, true, '30 s'), /timed out \(30 s\)/);
+  assert.match(Model.writeFault(137, true, '30 s'), /timed out \(30 s\)/);
+  assert.equal(Model.writeFault(1, true), 'failed (exit 1)');
+});

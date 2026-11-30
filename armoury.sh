@@ -9,23 +9,31 @@ set -u
 # --- helpers ---------------------------------------------------------------
 fw_root=/sys/class/firmware-attributes/asus-armoury/attributes
 esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+wr() { # $1 = sysfs node -> 1 when ANY write bit is set. Root writes through the
+       # helper, so the user's own -w is the wrong question; a 0444 node has no
+       # store method and fails even for root (issue #1).
+  local p; p=$(stat -c %a "$1" 2>/dev/null) || { printf '0'; return; }
+  [ $(( (8#$p) & 146 )) -ne 0 ] && printf '1' || printf '0'
+}
 
 attr_json() { # $1 = attribute dir (or file)
-  local a="$1" n cur pos dsp typ
+  local a="$1" n cur pos dsp typ w
   n=$(basename "$a")
   if [ -d "$a" ]; then
     cur=$(cat "$a/current_value" 2>/dev/null)
     pos=$(cat "$a/possible_values" 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
     dsp=$(cat "$a/display_name" 2>/dev/null)
     typ=$(cat "$a/type" 2>/dev/null)
+    w=$(wr "$a/current_value")
   else # plain-file attribute (e.g. pending_reboot)
     cur=$(cat "$a" 2>/dev/null)
     pos=""
     dsp="$n"
     typ="integer"
+    w=$(wr "$a")
   fi
-  printf '{"name":"%s","display":"%s","current":"%s","possible":"%s","type":"%s"}' \
-    "$(esc "$n")" "$(esc "$dsp")" "$(esc "$cur")" "$(esc "$pos")" "$(esc "$typ")"
+  printf '{"name":"%s","display":"%s","current":"%s","possible":"%s","type":"%s","writable":"%s"}' \
+    "$(esc "$n")" "$(esc "$dsp")" "$(esc "$cur")" "$(esc "$pos")" "$(esc "$typ")" "$w"
 }
 
 hwmon_by_name() { # $1 = hwmon name -> hwmon dir or empty
@@ -58,6 +66,7 @@ fi
 # Glob BAT*: this board is BAT1, others BAT0. First match wins.
 BAT=$(ls -d /sys/class/power_supply/BAT* 2>/dev/null | head -1)
 th=$(cat "$BAT/charge_control_end_threshold" 2>/dev/null)
+thw=$(wr "$BAT/charge_control_end_threshold")
 bstat=$(cat "$BAT/status" 2>/dev/null)
 bcap=$(cat "$BAT/capacity" 2>/dev/null)
 bcyc=$(cat "$BAT/cycle_count" 2>/dev/null)
@@ -122,8 +131,11 @@ epp=$(cat /sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference 
 bios=$(cat /sys/class/dmi/id/bios_version 2>/dev/null)
 board=$(cat /sys/class/dmi/id/board_name 2>/dev/null)
 fam=$(cat /sys/class/dmi/id/product_family 2>/dev/null)
+# The polkit helper writes everything. Without it every write exits 127
+# (issue #2), so the widget needs to know before it prompts.
+hw=0; command -v omarchy-armoury-helper >/dev/null 2>&1 && hw=1
 
-printf '{"attrs":[%s],"battery":{"status":"%s","capacity":"%s","cycles":"%s","now":"%s","full":"%s","design":"%s","vol":"%s","cur":"%s","threshold":"%s"},"fan":"%s","fanControl":{%s},"temps":{"cpu":%s,"gpu":%s,"nvme":%s},"profile":"%s","profiles":"%s","epp":"%s","bios":"%s","board":"%s","family":"%s"}\n' \
-  "$attrs" "$(esc "${bstat:-}")" "$(esc "${bcap:-}")" "$(esc "${bcyc:-}")" "$(esc "${bnow:-}")" "$(esc "${bfull:-}")" "$(esc "${bdes:-}")" "$(esc "${bvol:-}")" "$(esc "${bcur:-}")" "$(esc "${th:-}")" "$(esc "${fan:-}")" "$fan_ctrl" \
+printf '{"attrs":[%s],"battery":{"status":"%s","capacity":"%s","cycles":"%s","now":"%s","full":"%s","design":"%s","vol":"%s","cur":"%s","threshold":"%s","thresholdWritable":"%s"},"fan":"%s","fanControl":{%s},"temps":{"cpu":%s,"gpu":%s,"nvme":%s},"profile":"%s","profiles":"%s","epp":"%s","bios":"%s","board":"%s","family":"%s","helper":"%s"}\n' \
+  "$attrs" "$(esc "${bstat:-}")" "$(esc "${bcap:-}")" "$(esc "${bcyc:-}")" "$(esc "${bnow:-}")" "$(esc "${bfull:-}")" "$(esc "${bdes:-}")" "$(esc "${bvol:-}")" "$(esc "${bcur:-}")" "$(esc "${th:-}")" "$thw" "$(esc "${fan:-}")" "$fan_ctrl" \
   "$cpu_t" "$gpu_t" "$nvme_t" "$(esc "${prof:-}")" "$(esc "${prof_c:-}")" "$(esc "${epp:-}")" \
-  "$(esc "${bios:-}")" "$(esc "${board:-}")" "$(esc "${fam:-}")"
+  "$(esc "${bios:-}")" "$(esc "${board:-}")" "$(esc "${fam:-}")" "$hw"

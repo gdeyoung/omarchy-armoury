@@ -186,8 +186,11 @@ test("every Process records its exit code, and the busy guards re-arm after a ki
   assert.match(write, /root\.noteProbeExit\("write", exitCode\)/);
   assert.match(write, /root\.writeBusy = false/);
   assert.match(write, /root\.writeQueue = \[\]/);
-  // a write killed at its limit says so, both ways timeout(1) reports it
-  assert.match(write, /exitCode === 124 \|\| exitCode === 137/);
+  // a write killed at its limit says so, both ways timeout(1) reports it —
+  // decoded in Model.writeFault (124 and 137 asserted in armoury-model)
+  assert.match(write, /Model\.writeFault\(exitCode,/);
+  assert.match(Model.writeFault(124, true, "30 s"), /timed out/);
+  assert.match(Model.writeFault(137, true, "30 s"), /timed out/);
 });
 
 test("status reports the probe lifecycle", () => {

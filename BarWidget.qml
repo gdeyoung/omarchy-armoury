@@ -91,6 +91,11 @@ BarWidget {
       writeResult = "invalid value";
       return;
     }
+    if (state.helper === false) {
+      // No helper means pkexec can only exit 127 — say so now, before a prompt.
+      writeResult = Model.writeFault(127, false);
+      return;
+    }
     if (writeProc.running || writeQueue.length > 0)
       return; // a write is already in flight; the panel re-triggers after
     writeQueue = q;
@@ -126,10 +131,11 @@ BarWidget {
       if (exitCode !== 0) {
         root.writeBusy = false;
         root.writeQueue = [];
-        // 124 / 137: timeout(1) reports a run killed at its deadline.
-        root.writeResult = exitCode === 124 || exitCode === 137
-          ? "timed out (" + (Probe.DEADLINE_MS.write / 1000) + " s)"
-          : "failed (exit " + exitCode + ")";
+        // pkexec(1) exit codes decoded in the model: 124/137 deadline,
+        // 126 prompt dismissed, 127 helper missing or polkit action absent.
+        var helperOk = !(root.state.helper === false);
+        root.writeResult = Model.writeFault(exitCode, helperOk,
+          (Probe.DEADLINE_MS.write / 1000) + " s");
         root.refresh();
         return;
       }
