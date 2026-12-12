@@ -104,6 +104,10 @@ take_lock() {
   [ -x "$FLOCK" ] && [ -x "$TIMEOUT" ] || die 7 "flock(1) or timeout(1) is missing"
   [ -d "${LOCK%/*}" ] || die 7 "lock directory ${LOCK%/*} does not exist"
   [ -L "$LOCK" ] && die 7 "$LOCK is a symlink — refusing to use it"
+  # ...and so is anything else that is not a regular file. A directory makes
+  # the open fail; a FIFO makes it wait for a reader that never comes — this
+  # process parked before its own deadline, with no lock even taken.
+  [ -e "$LOCK" ] && [ ! -f "$LOCK" ] && die 7 "$LOCK is not a regular file — refusing to use it"
   # >> creates the file once without ever replacing one another run may
   # already hold; umask 022 above makes a new one 0644, so the user's probe
   # can open it read-only. Nothing here chmods or writes the path: a lock

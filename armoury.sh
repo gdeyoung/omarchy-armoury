@@ -152,11 +152,12 @@ hc=$(grep -m1 '^HELPER_CONTRACT=' "$HELPER" 2>/dev/null | tr -cd '0-9')
 # Is a privileged write in flight? The helper holds an exclusive flock(2) on
 # HELPER_LOCK for its whole run (v0.5.3), so a non-blocking shared lock from
 # here conflicts exactly while one is active. Anything else — no lock file
-# yet (no write since boot), unreadable, flock(1) missing — reads as "none".
+# yet (no write since boot), unreadable, not a regular file (opening a
+# FIFO would wait for its writer), flock(1) missing — reads as "none".
 # The flag only paces the widget's gate: the helper's lock, not this flag, is
 # what keeps two writes from overlapping.
 write_active=0
-if [ -r "$HELPER_LOCK" ] && [ -x "$FLOCK" ]; then
+if [ -f "$HELPER_LOCK" ] && [ -r "$HELPER_LOCK" ] && [ -x "$FLOCK" ]; then
   ( exec 9<"$HELPER_LOCK" || exit 99; "$FLOCK" -n -s 9 ); [ $? -eq 1 ] && write_active=1
 fi
 

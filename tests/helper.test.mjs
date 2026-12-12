@@ -373,6 +373,41 @@ test("a lock that cannot be taken safely fails closed (exit 7): nothing is writt
   assert.equal(lockIsHeld(box.hw.LOCK), false);
 });
 
+// A world-writable lock directory can hold more than a symlink where the lock
+// goes. Anything that is not a regular file is refused before it is opened.
+test("a directory where the lock goes is refused (exit 7): nothing is written", (t) => {
+  const dir = hardware(t, { build: (b, { mkdir }) => mkdir(b.hw.LOCK) });
+  const before = snapshot(dir);
+  const r = runHelper(dir, ["gpu-disable", "1"], { timeout: 4000 });
+  assert.equal(r.status, 7, `exit ${r.status} (${r.signal}): ${r.stderr}`);
+  assert.match(r.stderr, /cannot open .*|not a regular file/);
+  assertUntouched(dir, before);
+});
+
+test("a FIFO where the lock goes is refused (exit 7), not waited on — by the helper and by the probe", (t) => {
+  // Opening a FIFO for writing waits for a reader that never comes — a root
+  // process parked before its own deadline machinery, with no lock even
+  // taken — so it is refused before it is opened.
+  const fifo = hardware(t, { build: (b, { write, hangOn }) => { write(b.hw.LOCK, ""); hangOn(b.hw.LOCK); } });
+  const before = snapshot(fifo);
+  const r = runHelper(fifo, ["gpu-disable", "1"], { timeout: 4000 });
+  assert.equal(r.status, 7, `helper: exit ${r.status} (${r.signal}): ${r.stderr}`);
+  assert.match(r.stderr, /not a regular file/);
+  assertUntouched(fifo, before);
+  nothingLeft(fifo);
+  // The probe asks the same question of the same path (it opens the lock to
+  // read), and must not wait either.
+  const probe = probeCopy(fifo);
+  const p = spawnSync("/bin/bash", [probe.copy], { encoding: "utf8", timeout: 4000 });
+  assert.equal(p.status, 0, `armoury.sh on a FIFO lock: exit ${p.status} (${p.signal})`);
+  assert.equal(JSON.parse(p.stdout).writeActive, "0");
+  // And both scripts keep that check in front of their open.
+  assert.match(helperSource, /^  \[ -e "\$LOCK" \] && \[ ! -f "\$LOCK" \] && die 7 /m);
+  assert.ok(probeSource.indexOf('[ -f "$HELPER_LOCK" ]') >= 0
+    && probeSource.indexOf('[ -f "$HELPER_LOCK" ]') < probeSource.indexOf('exec 9<"$HELPER_LOCK"'),
+    "armoury.sh opens the lock without checking it is a regular file");
+});
+
 // --- what the probe tells the widget -------------------------------------------
 test("armoury.sh reports a write in flight from the helper's lock, and the helper's contract", async (t) => {
   const box = hardware(t);
