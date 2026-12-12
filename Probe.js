@@ -9,15 +9,26 @@
 // timeout(1):
 //
 //   timeout -k 1 <deadline> /bin/bash armoury.sh
-//   timeout -k 1 <deadline> pkexec omarchy-armoury-helper <verb> <value>
+//   timeout -k 1 <deadline> pkexec /usr/local/bin/omarchy-armoury-helper <verb> <value>
 //
 // timeout puts itself and the command in one process group; at the deadline
-// the whole group gets SIGTERM, a second later SIGKILL — a stalled helper
-// takes its children with it. The run then exits non-zero (124, or 137 after
-// a KILL), its output is incomplete (Model.parseProbe rejects it, so nothing
-// partial is applied and the previous sample stays) and `running` clears on
-// process death, which re-arms the widget's guards for the next tick or the
-// next write.
+// the whole group gets SIGTERM, a second later SIGKILL. For the probe that
+// is the whole story: it is the widget's own process, the TERM takes it and
+// every descendant down, the run exits non-zero (124, or 137 after a KILL),
+// its output is incomplete (Model.parseProbe rejects it, so nothing partial
+// is applied and the previous sample stays) and `running` clears on process
+// death, which re-arms the widget's guards for the next tick.
+//
+// v0.5.3: the write wrapper bounds the WAIT, not the write. The deadline
+// leaves room for the polkit password prompt and catches an abandoned one,
+// but pkexec elevates in place — once the helper runs it is root, and a
+// user-owned timeout may not signal root (kill(2) → EPERM): at its deadline
+// it can only wait, and killed itself (a shell restart) it orphans the
+// helper. So the deadline that bounds the firmware write, and the lock that
+// keeps two writes from overlapping, live in the privileged helper itself
+// (helper/omarchy-armoury-helper); the widget treats its wrapper's 124/137
+// as "no verdict" and holds its gate until a probe reports the helper's
+// lock released.
 //
 // Deadlines are whole seconds and sit far above the runtime measured on the
 // reference machine (armoury.sh ~110 ms; three runs 68/107/107 ms).
@@ -28,7 +39,7 @@ var KILL_AFTER_S = 1
 // Milliseconds a run may take before it is terminated.
 var DEADLINE_MS = {
   probe: 3000,    // armoury.sh — the bar tick (30 s) and the panel poll (3 s)
-  write: 120000   // pkexec omarchy-armoury-helper — includes the password prompt
+  write: 120000   // pkexec + helper — bounds the wait through the password prompt; the write itself is bounded inside the helper
 }
 
 // [timeout, -k, 1, <seconds>, argv…]. The deadline rounds UP to whole seconds.

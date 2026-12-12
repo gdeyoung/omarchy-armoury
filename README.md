@@ -64,16 +64,17 @@ That is the whole install. The plugin lands under `~/.config/omarchy/plugins/gde
 
 There is no `install.sh`. The v0.5.0 one had drifted from the tree — it copied five files and skipped every tab, `Gauge.qml` and `InfoPair.qml` — so an install from a clone left a panel that could not load its tabs. One install path, the standard one.
 
-Optional write support (battery care mode, charge limit, GPU mode, fan curve) is a separate sudo step, unchanged:
+Optional write support (battery care mode, charge limit, GPU mode, fan curve) is a separate sudo step:
 
 ```bash
 sudo bash ~/.config/omarchy/plugins/gdeyoung.armoury/helper/install-helper.sh   # installs /usr/local/bin/omarchy-armoury-helper + polkit action
 ```
 
-The helper is a strictly whitelisted writer: `charge-mode 0|1|2`,
-`charge-limit 20..100`, `gpu-disable 0|1`, `gpu-mux 0|1`, `fan-mode 0|1`, and
-`fan-point temp|pwm <1-8> <value>` are the only things it can do. The widget
-works read-only without it.
+**Upgrading from 0.5.2 or earlier: run that again.** The helper itself changed in 0.5.3, and `omarchy plugin update` does not reinstall it. The widget looks at the installed file's `HELPER_CONTRACT` line and, finding a helper older than the one it was built for, refuses to write through it and shows this command instead of a password prompt.
+
+The helper is a strictly whitelisted writer: `charge-mode 0|1|2`, `charge-limit 20..100`, `gpu-disable 0|1`, `gpu-mux 0|1`, `fan-mode 0|1`, and `fan-point temp|pwm <1-8> <value>` are the only things it can do; everything else is refused before a file is touched (exit 2). The widget works read-only without it.
+
+The helper also bounds and serializes its own work, which is why those guarantees hold no matter what the widget knows: every write and readback runs as a child of the helper's own root-owned `timeout -k 1` (10 s), and the whole run holds an exclusive `flock` on `/run/lock/omarchy-armoury-helper.lock` — a second run waits up to 12 s for the first and otherwise reports "in progress". The lock ends with the last process of a run, not with the helper script, so a write that outlives the widget still cannot overlap the next one.
 
 ## Uninstall
 
@@ -90,9 +91,12 @@ Same stateless-probe architecture as
 prints one JSON line (attributes, battery threshold, fan, temps, profile,
 identity) on a timer; the widget parses it with a pure `Model.js` that also
 runs under `node --test`. Writes are validated client-side, then executed by
-the polkit helper, then re-read.
+the polkit helper under the helper's own deadline and one-writer lock, then
+re-read.
 
 ## What's new
+
+- **v0.5.3** — The helper owns its deadline and its lock. From the marketplace review (#16288): the widget cleared its write gate when *its* `timeout(1)` wrapper exited, but that wrapper cannot reliably terminate the helper after elevation — pkexec elevates in place, so once the helper runs it is root and a user-owned timeout may not signal it (`kill` → EPERM). A firmware write could continue after the panel reported failure and accepted another action. Both bounds now live in the privileged helper, where they hold whatever the widget knows: every write and readback runs as a child of the helper's own root-owned `timeout -k 1` (10 s), and the whole run holds an exclusive `flock` on `/run/lock/omarchy-armoury-helper.lock` — a second run waits up to 12 s for the first, then reports "in progress", so two privileged writes never overlap, not even with a run the widget no longer knows about. The lock ends with the last process of a run, not with the helper script, and the lock file is used only if it is a regular file — a symlink, a directory or a FIFO planted at its path in the world-writable lock directory is refused before it is opened (a FIFO would wait forever). The probe reports the lock as `writeActive`; the widget treats its wrapper's 124/137 — or a wrapper killed outright — as *no verdict*, keeps the gate shut until a probe sees the lock released, and only then re-opens, on the same sample that already carries the re-read state. The helper's exit codes are now distinct (2 invalid input, 3 not on this machine, 4 firmware refused the write, 5 its deadline hit, 6 another write in progress, 7 helper runtime broken) and each has its own status line. It is called by its installed path — the one the polkit action names — instead of a bare name from `PATH`, and the widget refuses to write through a helper older than this contract (one without the deadline and lock), showing the reinstall command: **after upgrading from 0.5.2, run `sudo bash …/helper/install-helper.sh` again.** Tests: `tests/helper.test.mjs` runs the real helper and probe, as the plain user, against a fake `/sys` under `TMPDIR` (`tests/sandbox.mjs` rewrites only their location constants) — deadline, serialization, a helper killed mid-write, fail-closed lock setup, the whitelist.
 
 - **v0.5.2** — Writes explain themselves. The probe now reports whether each firmware attribute has a write bit at all, whether the charge-limit node does, and whether `omarchy-armoury-helper` is installed. `Model.chargeMode()` gains `writable`: a board whose `charge_mode` is read-only (0444 — no store method, so even root fails) hides the care-mode selector and says why instead of failing on every click (#1). Without the helper a write no longer spawns a polkit prompt that can only end in exit 127 — it stops up front with the install command (#2). `Model.writeFault()` decodes every pkexec exit (deadline, prompt dismissed 126, helper missing vs. polkit action absent 127, other), and the Advanced tab — which used to fail silently — shows the same status line as Battery and Fan, wrapped instead of elided.
 

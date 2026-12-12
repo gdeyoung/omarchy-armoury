@@ -206,3 +206,69 @@ test('writeFault explains the helper-missing and dismissed-prompt exits (issue #
   assert.match(Model.writeFault(137, true, '30 s'), /timed out \(30 s\)/);
   assert.equal(Model.writeFault(1, true), 'failed (exit 1)');
 });
+
+// v0.5.3 (marketplace review #16288): the helper bounds and serializes its
+// own work, and the widget reads the probe's report of both.
+test('parseProbe carries writeActive and the helper contract (v0.5.3 probe)', () => {
+  const s = Model.parseProbe('{"attrs":[],"helper":"1","helperContract":"2","writeActive":"1"}');
+  assert.equal(s.helper, true);
+  assert.equal(s.helperContract, 2);
+  assert.equal(s.writeActive, true);
+  assert.equal(Model.parseProbe('{"attrs":[],"helper":"1","writeActive":"0"}').writeActive, false);
+  assert.equal(Model.parseProbe('{"attrs":[],"helper":"1","writeActive":"yes"}').writeActive, false);
+  // a 0.5.2-or-older probe line has neither field: no write in flight, no contract
+  const old = Model.parseProbe(FIXTURE);
+  assert.equal(old.writeActive, false);
+  assert.equal(old.helperContract, 0);
+});
+
+test('writeUnknown: only an exit the helper or pkexec reported is a verdict', () => {
+  // verdicts: success, the helper's own 2-7 (each after it has stopped),
+  // and pkexec's 126/127 (both before anything elevated runs)
+  for (const code of [0, 2, 3, 4, 5, 6, 7, 126, 127])
+    assert.equal(Model.writeUnknown(code, 0), false, `exit ${code}`);
+  // the widget's wrapper gave up — both ways timeout(1) reports it
+  assert.equal(Model.writeUnknown(124, 0), true, 'exit 124');
+  assert.equal(Model.writeUnknown(137, 0), true, 'exit 137');
+  // the wrapper died of a signal (exitStatus 1), whatever the code says
+  for (const code of [0, 2, 5, 126, 127])
+    assert.equal(Model.writeUnknown(code, 1), true, `signalled, code ${code}`);
+  // anything else says nothing about the root helper: an older helper's 1,
+  // a code this widget does not know, no code at all
+  for (const code of [1, 8, 9, 99, 125, 128, 255, undefined, null, '', '0'])
+    assert.equal(Model.writeUnknown(code, 0), true, `exit ${String(code)}`);
+});
+
+test('writeFault names the helper\'s own exit codes, and invents nothing for others (v0.5.3)', () => {
+  const fault = (n) => Model.writeFault(n, true, '120 s');
+  assert.match(fault(124), /timed out \(120 s\).*no verdict/);
+  assert.match(fault(137), /timed out \(120 s\).*no verdict/);
+  assert.match(fault(2), /rejected the value/);
+  assert.match(fault(3), /not available on this machine/);
+  assert.match(fault(4), /refused the write/);
+  assert.match(fault(5), /helper stopped the write at its own deadline/);
+  assert.match(fault(6), /another write is still in progress/);
+  assert.match(fault(7), /could not run/);
+  // a code from neither pkexec nor this helper is not dressed up as one
+  assert.equal(fault(9), 'failed (exit 9)');
+  assert.doesNotMatch(fault(9), /timed out/);
+});
+
+test('helperStale: a helper older than the one this widget writes through (v0.5.3)', () => {
+  const s = (helper, helperContract) =>
+    Model.parseProbe(`{"attrs":[],"helper":"${helper}","helperContract":"${helperContract}"}`);
+  assert.equal(Model.helperStale(s(1, 2)), false);
+  assert.equal(Model.helperStale(s(1, 3)), false);
+  assert.equal(Model.helperStale(s(1, 1)), true, 'a pre-contract helper');
+  assert.equal(Model.helperStale(s(1, 0)), true, 'no contract line: a 0.5.2 helper');
+  assert.equal(Model.helperStale(Model.parseProbe('{"attrs":[],"helper":"1"}')), true);
+  // no helper at all is the other message's job (issue #2); neither is a
+  // state the probe has not reported yet
+  assert.equal(Model.helperStale(s(0, 0)), false);
+  assert.equal(Model.helperStale(Model.parseProbe('')), false);
+  assert.match(Model.helperStaleMessage(), /install-helper\.sh/);
+  // the shipped helper speaks the contract the widget demands
+  const helper = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'helper', 'omarchy-armoury-helper'), 'utf8');
+  assert.equal(Number(/^HELPER_CONTRACT=(\d+)$/m.exec(helper)[1]), Model.HELPER_CONTRACT);
+  assert.equal(Model.HELPER_PATH, '/usr/local/bin/omarchy-armoury-helper');
+});

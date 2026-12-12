@@ -38,8 +38,10 @@ BarWidget {
       waitForEnd: true
       onStreamFinished: {
         var next = Model.parseProbe(text);
-        if (next.ok)
+        if (next.ok) {
           root.state = next;
+          root.settleWriteHold(next);
+        }
       }
     }
     onExited: function (code) { root.noteProbeExit("probe", code) }
@@ -81,6 +83,10 @@ BarWidget {
   // queue through a single pkexec Process. verb validated by Model.validWrite.
   property var writeQueue: []
   property string writeLabel: ""
+  // v0.5.3: a write whose wrapper ended without a verdict (the wrapper's
+  // deadline, or the wrapper killed) leaves the gate shut until a probe
+  // reports the helper's lock released — see settleWriteHold.
+  property bool writeHold: false
 
   function applyWrites(label, writes) {
     var q = [];
@@ -96,6 +102,14 @@ BarWidget {
       writeResult = Model.writeFault(127, false);
       return;
     }
+    if (Model.helperStale(state)) {
+      // An older helper than this widget writes through (no deadline, no
+      // lock) — a plugin update does not reinstall it.
+      writeResult = Model.helperStaleMessage();
+      return;
+    }
+    if (writeHold)
+      return; // the previous write has no verdict yet; the status line says so
     if (writeProc.running || writeQueue.length > 0)
       return; // a write is already in flight; the panel re-triggers after
     writeQueue = q;
@@ -113,34 +127,61 @@ BarWidget {
     }
     var item = writeQueue[0];
     writeQueue = writeQueue.slice(1);
-    var cmd = ["pkexec", "omarchy-armoury-helper", item.verb];
+    // The installed helper by its full path (the one the polkit action
+    // names), never a bare name resolved through PATH.
+    var cmd = ["pkexec", Model.HELPER_PATH, item.verb];
     if (item.verb === "fan-point")
       cmd = cmd.concat([item.kind, String(item.index), String(item.value)]);
     else
       cmd.push(String(item.value));
-    // Generous deadline: the run includes the polkit password prompt, so the
-    // limit only catches an abandoned prompt (writeBusy would never clear).
+    // The wrapper bounds the WAIT, not the write: its limit leaves room for
+    // the password prompt and catches an abandoned one (writeBusy would
+    // never clear). Past elevation it cannot stop the root helper — pkexec
+    // elevates in place, and a user-owned timeout may not signal root — so
+    // the helper bounds and serializes its own work (v0.5.3) and the exit
+    // handler below refuses to treat this wrapper's death as a verdict.
     writeProc.command = Probe.wrap(Probe.DEADLINE_MS.write, cmd);
     writeProc.running = true;
   }
 
   Process {
     id: writeProc
-    onExited: function (exitCode) {
+    // Two parameters: exitStatus is 0 for a normal exit and 1 when the
+    // wrapper died of a signal (the literal — the engine resolves no
+    // ExitStatus name from a widget).
+    onExited: function (exitCode, exitStatus) {
       root.noteProbeExit("write", exitCode);
       if (exitCode !== 0) {
         root.writeBusy = false;
         root.writeQueue = [];
-        // pkexec(1) exit codes decoded in the model: 124/137 deadline,
-        // 126 prompt dismissed, 127 helper missing or polkit action absent.
+        // Decoded in the model: the wrapper's 124/137, pkexec's 126
+        // (prompt dismissed) / 127 (helper missing or polkit action absent),
+        // and the helper's own 2-7 once it ran.
         var helperOk = !(root.state.helper === false);
         root.writeResult = Model.writeFault(exitCode, helperOk,
           (Probe.DEADLINE_MS.write / 1000) + " s");
+        // Not a verdict: the root helper may still be writing. The gate stays
+        // shut until the probe sees its lock released; the helper's lock
+        // serializes whatever it is still doing against the next write.
+        if (Model.writeUnknown(exitCode, exitStatus))
+          root.writeHold = true;
         root.refresh();
         return;
       }
       root.runNextWrite();
     }
+  }
+
+  // The probe's answer to an undecided write: armoury.sh reports the
+  // helper's lock as writeActive. While it is held the helper is still
+  // running (or an orphaned one is) and nothing new is started; the first
+  // sample without it re-opens the gate — and that same sample already
+  // carries the re-read state, whatever the write ended up doing.
+  function settleWriteHold(s) {
+    if (!writeHold || s.writeActive)
+      return;
+    writeHold = false;
+    writeResult = Model.writeSettled();
   }
 
   // --- bar label ----------------------------------------------------------
