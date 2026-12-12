@@ -63,8 +63,8 @@ test("Probe.wrap: timeout(1) with --kill-after goes in front of the argv", () =>
   assert.deepEqual(argv(Probe.wrap(3000, ["/bin/bash", "/p/armoury.sh"])),
     [TIMEOUT, "-k", "1", "3", "/bin/bash", "/p/armoury.sh"]);
   // whole seconds, rounded up: a 2.5 s deadline must not shorten to 2
-  assert.deepEqual(argv(Probe.wrap(2500, ["pkexec", "omarchy-armoury-helper", "charge-limit", "80"])),
-    [TIMEOUT, "-k", "1", "3", "pkexec", "omarchy-armoury-helper", "charge-limit", "80"]);
+  assert.deepEqual(argv(Probe.wrap(2500, ["pkexec", Model.HELPER_PATH, "charge-limit", "80"])),
+    [TIMEOUT, "-k", "1", "3", "pkexec", "/usr/local/bin/omarchy-armoury-helper", "charge-limit", "80"]);
 });
 
 test("Probe.script: /bin/bash, the script path, then the probe's own arguments", () => {

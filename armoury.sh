@@ -6,6 +6,14 @@
 # Read-only. No arguments. Fails soft: missing pieces become null.
 set -u
 
+# --- where the helper lives (tests rewrite these lines in a copy) ------------
+# The one path pkexec is given, install-helper.sh installs and the polkit
+# action names: the helper that bounds and serializes its own writes.
+HELPER=/usr/local/bin/omarchy-armoury-helper
+# The helper holds an exclusive flock(2) here for the whole run (v0.5.3).
+HELPER_LOCK=/run/lock/omarchy-armoury-helper.lock
+FLOCK=/usr/bin/flock
+
 # --- helpers ---------------------------------------------------------------
 fw_root=/sys/class/firmware-attributes/asus-armoury/attributes
 esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
@@ -131,11 +139,28 @@ epp=$(cat /sys/devices/system/cpu/cpufreq/policy0/energy_performance_preference 
 bios=$(cat /sys/class/dmi/id/bios_version 2>/dev/null)
 board=$(cat /sys/class/dmi/id/board_name 2>/dev/null)
 fam=$(cat /sys/class/dmi/id/product_family 2>/dev/null)
-# The polkit helper writes everything. Without it every write exits 127
-# (issue #2), so the widget needs to know before it prompts.
-hw=0; command -v omarchy-armoury-helper >/dev/null 2>&1 && hw=1
+# The polkit helper writes everything. Without it every write stops before a
+# prompt (issue #2), so the widget needs to know before it prompts. It is
+# looked up at the path the widget hands to pkexec, not on PATH.
+hw=0; [ -x "$HELPER" ] && hw=1
+# And which contract the installed file speaks (its HELPER_CONTRACT= line):
+# the widget refuses to write through a helper older than the one it was
+# built for. 0 when the line is absent or unreadable.
+hc=$(grep -m1 '^HELPER_CONTRACT=' "$HELPER" 2>/dev/null | tr -cd '0-9')
+[ -n "$hc" ] || hc=0
 
-printf '{"attrs":[%s],"battery":{"status":"%s","capacity":"%s","cycles":"%s","now":"%s","full":"%s","design":"%s","vol":"%s","cur":"%s","threshold":"%s","thresholdWritable":"%s"},"fan":"%s","fanControl":{%s},"temps":{"cpu":%s,"gpu":%s,"nvme":%s},"profile":"%s","profiles":"%s","epp":"%s","bios":"%s","board":"%s","family":"%s","helper":"%s"}\n' \
+# Is a privileged write in flight? The helper holds an exclusive flock(2) on
+# HELPER_LOCK for its whole run (v0.5.3), so a non-blocking shared lock from
+# here conflicts exactly while one is active. Anything else — no lock file
+# yet (no write since boot), unreadable, flock(1) missing — reads as "none".
+# The flag only paces the widget's gate: the helper's lock, not this flag, is
+# what keeps two writes from overlapping.
+write_active=0
+if [ -r "$HELPER_LOCK" ] && [ -x "$FLOCK" ]; then
+  ( exec 9<"$HELPER_LOCK" || exit 99; "$FLOCK" -n -s 9 ); [ $? -eq 1 ] && write_active=1
+fi
+
+printf '{"attrs":[%s],"battery":{"status":"%s","capacity":"%s","cycles":"%s","now":"%s","full":"%s","design":"%s","vol":"%s","cur":"%s","threshold":"%s","thresholdWritable":"%s"},"fan":"%s","fanControl":{%s},"temps":{"cpu":%s,"gpu":%s,"nvme":%s},"profile":"%s","profiles":"%s","epp":"%s","bios":"%s","board":"%s","family":"%s","helper":"%s","helperContract":"%s","writeActive":"%s"}\n' \
   "$attrs" "$(esc "${bstat:-}")" "$(esc "${bcap:-}")" "$(esc "${bcyc:-}")" "$(esc "${bnow:-}")" "$(esc "${bfull:-}")" "$(esc "${bdes:-}")" "$(esc "${bvol:-}")" "$(esc "${bcur:-}")" "$(esc "${th:-}")" "$thw" "$(esc "${fan:-}")" "$fan_ctrl" \
   "$cpu_t" "$gpu_t" "$nvme_t" "$(esc "${prof:-}")" "$(esc "${prof_c:-}")" "$(esc "${epp:-}")" \
-  "$(esc "${bios:-}")" "$(esc "${board:-}")" "$(esc "${fam:-}")" "$hw"
+  "$(esc "${bios:-}")" "$(esc "${board:-}")" "$(esc "${fam:-}")" "$hw" "$hc" "$write_active"

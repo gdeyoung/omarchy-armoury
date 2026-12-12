@@ -60,12 +60,16 @@ Panel {
       // Probe lifecycle (v0.5.1): last exit code per process (0 = clean,
       // 124/137 = killed at its deadline), non-zero exits and deadline hits
       // since load, and the deadlines themselves. Host counters, not the panel's.
+      // v0.5.3: writeHold = the write gate is shut on an undecided write;
+      // writeActive = the probe sees the helper's lock held (a write in flight).
       probe: {
         probeExit: root.hostWidget ? root.hostWidget.probeExit : -1,
         writeExit: root.hostWidget ? root.hostWidget.writeExit : -1,
         failures: root.hostWidget ? root.hostWidget.probeFailures : 0,
         deadlines: root.hostWidget ? root.hostWidget.probeDeadlines : 0,
-        deadlineMs: Probe.DEADLINE_MS
+        deadlineMs: Probe.DEADLINE_MS,
+        writeHold: root.hostWidget ? root.hostWidget.writeHold : false,
+        writeActive: root.state.writeActive === true
       }
     });
   }

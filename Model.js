@@ -2,6 +2,21 @@
 // No Qt imports: loads from QML (import "Model.js" as Model) and node (require) for tests.
 // Charge-care decode facts live in the kit: system/armoury-charge-test.log.
 
+// Where install-helper.sh puts the polkit helper — the one path the widget
+// hands to pkexec, armoury.sh tests for and the polkit action names. Never a
+// bare name resolved through PATH: the guarantees of v0.5.3 (the helper's
+// own deadline and one-writer lock) live in the installed file, and a
+// different binary found first on PATH would have neither.
+var HELPER_PATH = "/usr/local/bin/omarchy-armoury-helper";
+
+// The helper contract this widget is built for — the HELPER_CONTRACT= line
+// of the installed file, read by armoury.sh into state.helperContract.
+// 2 = the helper bounds and serializes its own work (v0.5.3). `omarchy
+// plugin add` never reinstalls the helper, so an upgraded plugin can be
+// running beside a v0.5.2 helper that has neither; writes are refused with
+// the reason rather than made without the guarantee.
+var HELPER_CONTRACT = 2;
+
 // Charge-care mode labels. asus-armoury exposes charge_mode as 0;1;2 on this
 // board; the ASUS triad is Standard / Balanced / Maximum Lifespan and the
 // decode test (kit system/armoury-charge-test.sh) pins which integer is
@@ -103,6 +118,12 @@ function parseProbe(text) {
   out.battery.threshold = numOr(b.threshold, -1);
   out.battery.thresholdWritable = flag(b.thresholdWritable);
   out.helper = flag(d.helper);
+  // 0 when the installed helper has no HELPER_CONTRACT line (pre-0.5.3).
+  out.helperContract = numOr(d.helperContract, 0);
+  // v0.5.3: the polkit helper holds an exclusive lock while a write runs and
+  // armoury.sh reports it. A missing or unreadable flag is "none": the flag
+  // paces the widget's gate, the helper's lock is what serializes writes.
+  out.writeActive = String(d.writeActive) === "1";
   out.battery.cycles = numOr(b.cycles, null);
   out.battery.now = numOr(b.now, null);
   out.battery.full = numOr(b.full, null);
@@ -317,25 +338,74 @@ function batteryStats(p) {
   };
 }
 
-// writeFault: the status line for a finished write process. exitCode comes from
-// pkexec(1): 126 = the authentication dialog was dismissed; 127 = an
-// authorization error or the command could not be run — always the latter when
-// the helper binary is missing (issue #2). timeoutLabel is e.g. "30 s".
+// writeFault: the status line for a finished write process. exitCode is the
+// wrapper's: pkexec(1)'s own, or the helper's once it ran (the wrapper passes
+// it through). timeoutLabel is e.g. "120 s".
+//
+// v0.5.3: 124/137 are the WIDGET's wrapper giving up, not the write's
+// verdict. Past elevation the wrapper may not signal the root helper
+// (pkexec elevates in place), so it can only wait — and if it is killed
+// itself (the shell restarts) the helper is orphaned and carries on. The
+// helper bounds and serializes its own work; the widget keeps its gate shut
+// until a probe reports the helper's lock released (writeUnknown).
 function writeFault(exitCode, helperPresent, timeoutLabel) {
   var n = Number(exitCode);
-  if (n === 124 || n === 137) return "timed out (" + (timeoutLabel || "the deadline") + ")";
+  if (n === 124 || n === 137)
+    return "timed out (" + (timeoutLabel || "the deadline") + ") — no verdict: the helper may still be finishing the write. Writes resume once it has.";
   if (n === 126) return "cancelled — the password prompt was dismissed";
   if (n === 127 && helperPresent === false)
     return "Write helper not installed — from the plugin folder: sudo bash helper/install-helper.sh";
   if (n === 127) return "pkexec could not run the helper (exit 127) — is its polkit action installed?";
+  // The helper's own codes (see the header of helper/omarchy-armoury-helper).
+  // It reports one only after it has stopped, so these are verdicts.
+  if (n === 2) return "refused — the helper rejected the value";
+  if (n === 3) return "not available on this machine — the firmware does not expose it";
+  if (n === 4) return "the firmware refused the write — the control may be read-only on this board";
+  if (n === 5) return "timed out — the helper stopped the write at its own deadline";
+  if (n === 6) return "another write is still in progress — wait for it to finish, then try again";
+  if (n === 7) return "the helper could not run (its lock or timeout tooling is missing) — reinstall it: sudo bash helper/install-helper.sh";
   return "failed (exit " + exitCode + ")";
+}
+
+// writeUnknown: did a finished write process leave the helper's state
+// undecided? Only an exit the helper or pkexec itself reported is a verdict:
+// 0, pkexec's 126/127 (both before anything elevated runs) and the helper's
+// 2-7 (each after it has stopped). Everything else — the wrapper's deadline
+// (124, or 137 after its KILL), a wrapper that died of a signal (exitStatus
+// 1; the literal, never ExitStatus.CrashExit: the engine resolves no such
+// name from a widget), an unknown code from an older helper — says nothing
+// about a root process the wrapper could not signal.
+function writeUnknown(exitCode, exitStatus) {
+  if (typeof exitCode !== "number" || !Number.isInteger(exitCode)) return true;
+  if (Number(exitStatus) === 1) return true;
+  if (exitCode === 0 || exitCode === 126 || exitCode === 127) return false;
+  return !(exitCode >= 2 && exitCode <= 7);
+}
+
+// helperStale: a helper is installed, but an older one than this widget
+// writes through. Asked only of a state the probe actually reported (the
+// initial, unparsed state says nothing) and checked before any prompt.
+function helperStale(s) {
+  return s.ok === true && s.helper === true && !(Number(s.helperContract) >= HELPER_CONTRACT);
+}
+
+function helperStaleMessage() {
+  return "The installed write helper is out of date — it predates 0.5.3 (no write deadline, no one-writer lock). Reinstall it from the plugin folder: sudo bash helper/install-helper.sh";
+}
+
+// writeSettled: the status line once a probe has seen the helper's lock
+// released after an undecided write (writeUnknown) — the state shown next
+// to it is the re-read one.
+function writeSettled() {
+  return "The earlier write has finished — the panel shows the re-read state.";
 }
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
-    CHARGE_MODES, GPU_MODES, tempLevel, fanString, parseProbe,
+    HELPER_PATH, HELPER_CONTRACT, CHARGE_MODES, GPU_MODES, tempLevel, fanString, parseProbe,
     chargeMode, chargeModeLabel, pendingReboot, identityLines, validWrite,
     gpuCapability, gpuOptions, gpuMode, gpuWrites, batteryStats,
-    fanControl, validateCurve, fanCurveWrites, fanPolicyLabel, writeFault
+    fanControl, validateCurve, fanCurveWrites, fanPolicyLabel, writeFault,
+    writeUnknown, writeSettled, helperStale, helperStaleMessage
   };
 }

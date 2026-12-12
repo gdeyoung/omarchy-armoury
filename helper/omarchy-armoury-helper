@@ -1,99 +1,196 @@
 #!/usr/bin/env bash
 # omarchy-armoury-helper — polkit-gated writer for gdeyoung.armoury.
 # Installed root-owned at /usr/local/bin. Invoked as:
-#   pkexec omarchy-armoury-helper charge-mode 0|1|2
-#   pkexec omarchy-armoury-helper charge-limit 20..100
-#   pkexec omarchy-armoury-helper gpu-disable 0|1
-#   pkexec omarchy-armoury-helper gpu-mux 0|1
-#   pkexec omarchy-armoury-helper fan-mode 0|1
-#   pkexec omarchy-armoury-helper fan-point temp|pwm <1-8> <30..100|0..255>
-# Strictly whitelisted verbs; everything else exits 1.
+#   pkexec /usr/local/bin/omarchy-armoury-helper charge-mode 0|1|2
+#   pkexec /usr/local/bin/omarchy-armoury-helper charge-limit 20..100
+#   pkexec /usr/local/bin/omarchy-armoury-helper gpu-disable 0|1
+#   pkexec /usr/local/bin/omarchy-armoury-helper gpu-mux 0|1
+#   pkexec /usr/local/bin/omarchy-armoury-helper fan-mode 0|1
+#   pkexec /usr/local/bin/omarchy-armoury-helper fan-point temp|pwm <1-8> <30..100|0..255>
+# Strictly whitelisted verbs and values; everything else exits 2. No shell
+# ever sees caller-supplied text: values reach the write as argv.
+#
+# v0.5.3 — this helper owns its deadline and its serialization (marketplace
+# review #16288: "enforce the deadline and serialization inside the
+# privileged helper"). The widget starts it under a user-owned timeout(1),
+# and that wrapper's exit says nothing about this process: pkexec elevates
+# in place, so once this script runs it is root and the wrapper may not
+# signal it (kill(2) → EPERM) — at its deadline it can only wait, and if
+# the wrapper itself is killed (the shell restarts mid-write) this process
+# is orphaned and carries on. So the bounds live here, where they hold:
+#
+#   DEADLINE    every firmware write and readback runs as a child of a
+#               root-owned `timeout -k 1 WRITE_TIMEOUT_S`: a step that hangs
+#               is TERM'd at the deadline and KILL'd a second later (exit 5).
+#   ONE WRITER  the whole run holds an exclusive flock(2) on LOCK. A second
+#               helper waits LOCK_WAIT_S for the first to finish (exit 6 if
+#               it does not), so two privileged writes never overlap — not
+#               even with an orphaned run the widget no longer knows about.
+#               fd 9 stays open in the children on purpose: the kernel
+#               releases the lock only once every process of the run is gone.
+#               armoury.sh reports the lock as `writeActive` so the widget
+#               holds its gate until then.
+#
+# Exit codes: 0 written; 2 invalid arguments; 3 not available on this
+# machine; 4 the firmware refused the write; 5 the helper's deadline hit;
+# 6 another write is in progress; 7 the helper's runtime is broken (flock(1),
+# timeout(1) or the lock file). 126 and 127 are pkexec's own and never used
+# here. One line on stderr says which; stdout carries the value read back.
+# The worst case for one run is LOCK_WAIT_S + 2 x (WRITE_TIMEOUT_S + 1) —
+# 34 s with the values below, inside the widget's 120 s wrapper.
 set -euo pipefail
+umask 022
+# Nothing is looked up through an inherited PATH: pkexec hands down a clean
+# one, and the two tools below are called by absolute path regardless.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# What the widget may demand of this file before it will write through it
+# (armoury.sh reads this line): 2 = the helper bounds and serializes its own
+# work. A widget built for 2 refuses an older helper instead of assuming
+# guarantees it does not have. Bump only when that dependency changes.
+HELPER_CONTRACT=2
+
+# --- where the hardware and the tools are (tests rewrite these lines in a copy)
+FW_ATTRS=/sys/class/firmware-attributes/asus-armoury/attributes
+POWER_SUPPLY=/sys/class/power_supply
+HWMON=/sys/class/hwmon
+LOCK=/run/lock/omarchy-armoury-helper.lock
+FLOCK=/usr/bin/flock
+TIMEOUT=/usr/bin/timeout
+# One firmware write or readback. A firmware attribute read takes ~1 ms on
+# the reference board (three runs 1.1/0.9/0.9 ms; the write is not measurable
+# there — charge_mode is read-only); 10 s leaves more than an order of
+# magnitude over any WMI store and stays far below the widget's wrapper.
+WRITE_TIMEOUT_S=10
+# A second helper waits out a first run stopped at its write deadline
+# (WRITE_TIMEOUT_S plus the 1 s KILL grace) with a second to spare before
+# reporting "in progress", so back-to-back clicks serialize instead of
+# failing.
+LOCK_WAIT_S=12
+
+die() { echo "omarchy-armoury-helper: $2" >&2; exit "$1"; }
+
+# A decimal whole number as bash's [ wants it, and short enough that the
+# base-10 normalization below cannot overflow.
+is_uint() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; [ "${#1}" -le 9 ]; }
+
+# One step under the helper's own deadline. timeout(1) is root here, so
+# unlike the widget's wrapper it can stop what it started: TERM at
+# WRITE_TIMEOUT_S, KILL a second later, for the step and its children.
+bounded() { "$TIMEOUT" -k 1 "$WRITE_TIMEOUT_S" "$@"; }
+
+step_failed() { # $1 = exit status of a bounded step, $2 = what it was doing
+  case "$1" in
+    124|137) die 5 "$2 hit the ${WRITE_TIMEOUT_S} s deadline and was stopped" ;;
+    125|126|127) die 7 "$2 could not start (exit $1)" ;; # timeout(1)'s own codes
+    *) die 4 "$2 failed (exit $1)" ;;
+  esac
+}
+
+fw_path() { # $1 = attribute name → its current_value path; status 1 when absent
+  [ -d "$FW_ATTRS/$1" ] || return 1
+  printf '%s' "$FW_ATTRS/$1/current_value"
+}
+
+asus_hwmon() { # the "asus" hwmon directory, or nothing
+  local d
+  for d in "$HWMON"/hwmon*; do
+    if [ "$(/usr/bin/cat "$d/name" 2>/dev/null)" = "asus" ]; then printf '%s' "$d"; return 0; fi
+  done
+  return 0
+}
+
+take_lock() {
+  local rc=0
+  [ -x "$FLOCK" ] && [ -x "$TIMEOUT" ] || die 7 "flock(1) or timeout(1) is missing"
+  [ -d "${LOCK%/*}" ] || die 7 "lock directory ${LOCK%/*} does not exist"
+  [ -L "$LOCK" ] && die 7 "$LOCK is a symlink — refusing to use it"
+  # >> creates the file once without ever replacing one another run may
+  # already hold; umask 022 above makes a new one 0644, so the user's probe
+  # can open it read-only. Nothing here chmods or writes the path: a lock
+  # file planted in a world-writable lock directory must not be usable to
+  # aim a root chmod elsewhere. fd 9 is inherited by every step below and
+  # closed by nothing: the lock ends with the last process of this run, not
+  # with this script.
+  exec 9>>"$LOCK" || die 7 "cannot open $LOCK"
+  "$FLOCK" -w "$LOCK_WAIT_S" 9 || rc=$?
+  [ "$rc" -eq 0 ] && return 0
+  [ "$rc" -eq 1 ] && die 6 "another write is in progress"
+  die 7 "cannot lock $LOCK (flock exit $rc)"
+}
+
+sys_write() { # $1 = sysfs file, $2 = value, $3 = label for messages
+  local rc=0
+  # The value travels as argv ($1 inside), never inside the code string.
+  bounded /bin/bash -c 'printf "%s" "$1" > "$2"' omarchy-armoury-helper "$2" "$1" || rc=$?
+  [ "$rc" -eq 0 ] || step_failed "$rc" "writing $3"
+}
+
+sys_read() { # $1 = sysfs file → its first 64 bytes; a readback is best effort
+  bounded /usr/bin/head -c 64 "$1" 2>/dev/null || true
+}
 
 verb="${1:-}"
 value="${2:-}"
 
-ATTR=/sys/class/firmware-attributes/asus-armoury/attributes
-TH=$(ls /sys/class/power_supply/BAT*/charge_control_end_threshold 2>/dev/null | head -1)
-FANH=$(for d in /sys/class/hwmon/hwmon*; do [ "$(cat "$d/name" 2>/dev/null)" = "asus" ] && printf '%s' "$d" && break; done)
-
-attr_path() { # $1 = attribute name; empty when absent
-  [ -d "$ATTR/$1" ] && printf '%s' "$ATTR/$1/current_value"
-}
-
-fw_write() { # $1 = attribute name, $2 = value
-  local p
-  p=$(attr_path "$1")
-  [ -n "$p" ] || { echo "attribute not present: $1" >&2; exit 1; }
-  printf '%s' "$2" > "$p"
-}
-
-fw_read() { # $1 = attribute name
-  local p
-  p=$(attr_path "$1")
-  [ -n "$p" ] && cat "$p"
-}
-
+# --- validate everything before anything is touched (exit 2 / 3) -------------
 case "$verb" in
   charge-mode)
-    case "$value" in
-      0|1|2) ;;
-      *) echo "invalid charge-mode value: $value" >&2; exit 1 ;;
-    esac
-    fw_write charge_mode "$value"
-    fw_read charge_mode
+    [ "$#" -eq 2 ] || die 2 "usage: charge-mode 0|1|2"
+    case "$value" in 0|1|2) ;; *) die 2 "charge-mode wants 0, 1 or 2" ;; esac
+    target=$(fw_path charge_mode) || die 3 "this firmware does not expose charge_mode"
     ;;
   charge-limit)
-    n=$(printf '%s' "$value" | tr -cd '0-9')
-    if [ -z "$n" ] || [ "$n" -lt 20 ] || [ "$n" -gt 100 ]; then
-      echo "invalid charge-limit value: $value" >&2
-      exit 1
-    fi
-    [ -n "$TH" ] || { echo "no charge_control_end_threshold found" >&2; exit 1; }
-    printf '%s' "$n" > "$TH"
-    cat "$TH"
+    [ "$#" -eq 2 ] || die 2 "usage: charge-limit 20..100"
+    is_uint "$value" || die 2 "charge-limit wants a whole number from 20 to 100"
+    value=$((10#$value))
+    { [ "$value" -ge 20 ] && [ "$value" -le 100 ]; } || die 2 "charge-limit wants a whole number from 20 to 100"
+    # Glob BAT*: this board is BAT1, others BAT0. First match wins.
+    target=""
+    for f in "$POWER_SUPPLY"/BAT*/charge_control_end_threshold; do
+      if [ -e "$f" ]; then target=$f; break; fi
+    done
+    [ -n "$target" ] || die 3 "no battery charge threshold on this machine"
     ;;
   gpu-disable)
-    case "$value" in
-      0|1) ;;
-      *) echo "invalid gpu-disable value: $value" >&2; exit 1 ;;
-    esac
-    fw_write dgpu_disable "$value"
-    fw_read dgpu_disable
+    [ "$#" -eq 2 ] || die 2 "usage: gpu-disable 0|1"
+    case "$value" in 0|1) ;; *) die 2 "gpu-disable wants 0 or 1" ;; esac
+    target=$(fw_path dgpu_disable) || die 3 "this firmware does not expose dgpu_disable"
     ;;
   gpu-mux)
-    case "$value" in
-      0|1) ;;
-      *) echo "invalid gpu-mux value: $value" >&2; exit 1 ;;
-    esac
-    fw_write gpu_mux_mode "$value"
-    fw_read gpu_mux_mode
+    [ "$#" -eq 2 ] || die 2 "usage: gpu-mux 0|1"
+    case "$value" in 0|1) ;; *) die 2 "gpu-mux wants 0 or 1" ;; esac
+    target=$(fw_path gpu_mux_mode) || die 3 "this firmware does not expose gpu_mux_mode"
     ;;
   fan-mode) # 0 = BIOS default curve, 1 = custom curve
-    case "$value" in
-      0|1) ;;
-      *) echo "invalid fan-mode value: $value" >&2; exit 1 ;;
-    esac
-    [ -n "$FANH" ] && [ -e "$FANH/pwm1_enable" ] || { echo "no asus fan hwmon" >&2; exit 1; }
-    printf '%s' "$value" > "$FANH/pwm1_enable"
-    cat "$FANH/pwm1_enable"
+    [ "$#" -eq 2 ] || die 2 "usage: fan-mode 0|1"
+    case "$value" in 0|1) ;; *) die 2 "fan-mode wants 0 or 1" ;; esac
+    FANH=$(asus_hwmon)
+    { [ -n "$FANH" ] && [ -e "$FANH/pwm1_enable" ]; } || die 3 "no asus fan control on this machine"
+    target="$FANH/pwm1_enable"
     ;;
-  fan-point) # fan-point temp|pwm <1-8> <value>
+  fan-point) # fan-point temp|pwm <1-8> <30..100|0..255>
     kind="${2:-}"; idx="${3:-}"; val="${4:-}"
-    case "$kind" in temp|pwm) ;; *) echo "invalid fan-point kind: $kind" >&2; exit 1 ;; esac
-    case "$idx" in [1-8]) ;; *) echo "invalid fan-point index: $idx" >&2; exit 1 ;; esac
-    case "$val" in ''|*[!0-9]*) echo "invalid fan-point value: $val" >&2; exit 1 ;; esac
+    [ "$#" -eq 4 ] || die 2 "usage: fan-point temp|pwm <1-8> <value>"
+    case "$kind" in temp|pwm) ;; *) die 2 "fan-point kind must be temp or pwm" ;; esac
+    case "$idx" in [1-8]) ;; *) die 2 "fan-point index must be 1-8" ;; esac
+    is_uint "$val" || die 2 "fan-point value must be a whole number"
+    val=$((10#$val)) # decimal, leading zeros and all — 080 is 80
     if [ "$kind" = temp ]; then
-      [ "$val" -ge 30 ] && [ "$val" -le 100 ] || { echo "temp out of range 30-100: $val" >&2; exit 1; }
+      { [ "$val" -ge 30 ] && [ "$val" -le 100 ]; } || die 2 "fan-point temp must be 30-100"
     else
-      [ "$val" -le 255 ] || { echo "pwm out of range 0-255: $val" >&2; exit 1; }
+      [ "$val" -le 255 ] || die 2 "fan-point pwm must be 0-255"
     fi
-    [ -n "$FANH" ] && [ -e "$FANH/pwm1_auto_point${idx}_${kind}" ] || { echo "fan curve not supported" >&2; exit 1; }
-    printf '%s' "$val" > "$FANH/pwm1_auto_point${idx}_${kind}"
-    cat "$FANH/pwm1_auto_point${idx}_${kind}"
+    FANH=$(asus_hwmon)
+    { [ -n "$FANH" ] && [ -e "$FANH/pwm1_auto_point${idx}_${kind}" ]; } || die 3 "this firmware does not expose a fan curve"
+    target="$FANH/pwm1_auto_point${idx}_${kind}"
+    value=$val
     ;;
   *)
-    echo "unknown verb: $verb" >&2
-    exit 1
+    die 2 "unknown verb; the list is in the header of this script"
     ;;
 esac
+
+# --- one writer at a time, then the bounded write and readback -----------------
+take_lock
+sys_write "$target" "$value" "$verb"
+sys_read "$target"
